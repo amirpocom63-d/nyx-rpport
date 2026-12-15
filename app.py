@@ -17,6 +17,8 @@ import os
 import random
 import re
 import sqlite3
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -24,6 +26,7 @@ from typing import Optional
 from Crypto.PublicKey import RSA
 from Crypto.Signature import pkcs1_15 as pkcs1_15_sig
 from rubpy import Client as RubikaClient
+import rubpy.network as rubpy_network
 from rubpy.crypto import Crypto
 from rubpy.enums import ReportType
 
@@ -60,6 +63,12 @@ DEFAULT_SUB_QUOTA = 2000                 # سقف پیش‌فرض اشتراک �
 REPORT_DELAY      = 3                    # فاصله پیش‌فرض بین گزارش‌ها (ثانیه)
 RUBIKA_TYPE_GAP   = 8                    # مکث بین «انواع» گزارش روبیکا (ثانیه) — ضد بن
 
+# ── اتصال روبیکا ──
+RUBIKA_PROXY      = os.environ.get("RUBIKA_PROXY", "").strip() or None  # مثال: http://127.0.0.1:8080
+RUBIKA_TIMEOUT    = 20                   # مهلت هر درخواست روبیکا (ثانیه)
+RUBIKA_RETRY      = 3                    # تلاش مجدد هنگام خطای موقت شبکه
+RUBIKA_DC_TTL     = 900                  # مدت نگهداری کش لیست دیتاسنترها (ثانیه)
+
 # ── کانال‌های اجباری ──
 REQUIRED_CHANNELS = ["ASTRO_DINET"]
 
@@ -70,9 +79,18 @@ REPORT_GROUP_ID = None
 # ══════════════════════════════════════════════════════════════════════
 #  لاگ و مسیرها
 # ══════════════════════════════════════════════════════════════════════
+# اگر خروجی ترمینال UTF-8 نباشد، حروف فارسی لاگ باعث UnicodeEncodeError نشود
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
+# لاگ‌ها به stdout می‌روند؛ پنل‌های میزبان stderr را خطای ([err]) حساب می‌کنند
+# و همین باعث می‌شد حتی پیام‌های INFO با برچسب خطا دیده شوند.
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     level=logging.INFO,
+    stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
 
@@ -991,24 +1009,106 @@ def kb_force_join() -> InlineKeyboardMarkup:
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  اتصال پایدار به روبیکا (کش دیتاسنتر + تلاش مجدد)
+# ══════════════════════════════════════════════════════════════════════
+# rubpy برای هر کلاینت جدید (ورود، جستجوی هدف، هر حلقه گزارش) لیست
+# دیتاسنترها را از getdcmess.iranlms.ir می‌گیرد؛ اگر آن درخواست کند یا
+# وقفه بیفتد ۲۰ ثانیه معطل می‌شود و خطای
+# «Failed to retrieve Data Centers (attempt x/5)» می‌دهد.
+# این کش باعث می‌شود لیست فقط یک‌بار گرفته شود و بقیه اتصال‌ها سریع باشند.
+_dc_cache: dict = {"at": 0.0, "data": None}
+_orig_get_dcs = rubpy_network.Network.get_dcs
+
+
+async def _get_dcs_cached(self, max_retries: int = 3, backoff: float = 1.0) -> bool:
+    cached = _dc_cache["data"]
+    if cached and (time.monotonic() - _dc_cache["at"]) < RUBIKA_DC_TTL:
+        self.api_map = dict(cached["api_map"])
+        self._api_code_by_url = dict(cached["code_by_url"])
+        self.api_priority = list(cached["priority"])
+        self.api_url = cached["api_url"]
+        self.wss_url = cached["wss_url"]
+        return True
+
+    ok = await _orig_get_dcs(self, max_retries=max_retries, backoff=backoff)
+    if ok and self.api_url and self.wss_url:
+        _dc_cache["at"] = time.monotonic()
+        _dc_cache["data"] = {
+            "api_map": dict(self.api_map),
+            "code_by_url": dict(self._api_code_by_url),
+            "priority": list(self.api_priority),
+            "api_url": self.api_url,
+            "wss_url": self.wss_url,
+        }
+    return ok
+
+
+rubpy_network.Network.get_dcs = _get_dcs_cached
+
+
+def rubika_client(name: str) -> RubikaClient:
+    """ساخت کلاینت روبیکا با تنظیمات مشترک (پروکسی اختیاری از محیط RUBIKA_PROXY)."""
+    kwargs = {"timeout": RUBIKA_TIMEOUT, "max_retries": 5}
+    if RUBIKA_PROXY:
+        kwargs["proxy"] = RUBIKA_PROXY
+    return RubikaClient(name=name, **kwargs)
+
+
+_TRANSIENT_WORDS = (
+    "data centers", "timeout", "timed out", "network", "unreachable",
+    "cannot connect", "connection", "temporary", "reset by peer",
+    "no route to host", "dns", "ssl",
+)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """آیا خطا موقتی (شبکه/سرور) است یا مشکل جدی مثل کد اشتباه؟"""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+        return True
+    msg = str(exc).lower()
+    return any(w in msg for w in _TRANSIENT_WORDS)
+
+
+async def rubika_op(factory, attempts: int = RUBIKA_RETRY, delay: float = 2.0):
+    """اجرای عملیات روبیکا؛ خطاهای موقت شبکه دوباره تلاش می‌شوند.
+
+    خطاهای جدی (کد اشتباه، بن و...) بدون تکرار بالا می‌روند.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return await factory()
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient(exc):
+                raise
+            wait = delay * attempt
+            logger.warning(
+                "rubika: خطای موقت شبکه (تلاش %d/%d): %s — %.0f ثانیه دیگر تلاش می‌شود",
+                attempt, attempts, exc or type(exc).__name__, wait,
+            )
+            await asyncio.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  لاگین روبیکا
 # ══════════════════════════════════════════════════════════════════════
 async def rubika_send_code(phone: str, pass_key: str = None) -> dict:
     tmp_path = os.path.join(RUBIKA_SESSIONS, f"tmp_{phone}_{random.randint(1000, 9999)}")
-    client = RubikaClient(name=tmp_path)
+    client = rubika_client(tmp_path)
     await client.connect()
     try:
         kwargs = {"phone_number": phone, "send_type": "SMS"}
         if pass_key is not None:
             kwargs["pass_key"] = pass_key
-        result = await client.send_code(**kwargs)
+        # خرابی موقت لیست دیتاسنترها نباید کل ورود را بشکند
+        result = await rubika_op(lambda: client.send_code(**kwargs))
         return {
             "status": result.status,
             "phone_code_hash": result.phone_code_hash,
             "hint_pass_key": getattr(result, "hint_pass_key", None),
         }
     except Exception as e:
-        raise RuntimeError(f"خطا در ارسال کد: {e}")
+        raise RuntimeError(f"خطا در ارسال کد: {e or type(e).__name__}")
     finally:
         try:
             await client.disconnect()
@@ -1020,16 +1120,16 @@ async def rubika_send_code(phone: str, pass_key: str = None) -> dict:
 async def rubika_sign_in(tg_id: int, phone: str, code: str, phone_code_hash: str) -> dict:
     session_name = f"rb_{tg_id}_{phone}"
     session_path = os.path.join(RUBIKA_SESSIONS, session_name)
-    client = RubikaClient(name=session_path)
+    client = rubika_client(session_path)
     await client.connect()
     try:
         public_key, private_key = Crypto.create_keys()
-        result = await client.sign_in(
+        result = await rubika_op(lambda: client.sign_in(
             phone_code=code,
             phone_number=phone,
             phone_code_hash=phone_code_hash,
             public_key=public_key,
-        )
+        ))
         if result.status != "OK":
             raise RuntimeError(f"خطا در ورود: {result.status}")
 
@@ -1061,7 +1161,7 @@ async def rubika_sign_in(tg_id: int, phone: str, code: str, phone_code_hash: str
         except Exception:
             pass
         cleanup_session_files(session_path)
-        raise RuntimeError(f"خطا در ورود: {e}")
+        raise RuntimeError(f"خطا در ورود: {e or type(e).__name__}")
 
 
 async def resolve_object_guid(session_path: str, text: str) -> Optional[str]:
@@ -1069,9 +1169,11 @@ async def resolve_object_guid(session_path: str, text: str) -> Optional[str]:
     if looks_like_guid(text):
         return text
     try:
-        client = RubikaClient(name=session_path)
+        client = rubika_client(session_path)
         async with client:
-            result = await client.get_object_by_username(text)
+            result = await rubika_op(
+                lambda: client.get_object_by_username(text), attempts=2
+            )
             for attr in ("object_guid", "user_guid", "guid", "group_guid", "channel_guid"):
                 val = getattr(result, attr, None)
                 if val and looks_like_guid(val):
@@ -2472,16 +2574,20 @@ async def _rb_single_loop(session_path: str, object_guid: str, report_type_enum:
     if start_delay > 0:
         await asyncio.sleep(start_delay)     # شروع پلکانی اکانت‌ها
     try:
-        client = RubikaClient(name=session_path)
+        client = rubika_client(session_path)
         async with client:
             for i in range(1, count + 1):
                 if user_stop.get(tg_id):
                     break
                 try:
                     if report_type_enum == ReportType.OTHER:
-                        await client.report_object(object_guid, report_type_enum, description=other_text)
+                        send = lambda: client.report_object(
+                            object_guid, report_type_enum, description=other_text
+                        )
                     else:
-                        await client.report_object(object_guid, report_type_enum)
+                        send = lambda: client.report_object(object_guid, report_type_enum)
+                    # خطای موقت شبکه/دیتاسنتر یک‌بار دیگر تلاش می‌شود
+                    await rubika_op(send, attempts=2)
                     sent += 1
                 except Exception as exc:
                     failed += 1
@@ -3241,15 +3347,38 @@ def build_app() -> tuple[Bot, Dispatcher]:
     return bot, dp
 
 
+async def warmup_rubika_api() -> None:
+    """یک‌بار لیست دیتاسنترهای روبیکا را می‌گیرد.
+
+    هم DNS گرم می‌شود، هم کش پر می‌شود و هم اگر سرور روبیکا از این
+    سرور در دسترس نباشد، همان اول با یک خطای واضح مشخص می‌شود.
+    """
+    tmp = os.path.join(RUBIKA_SESSIONS, "tmp_warmup")
+    client = rubika_client(tmp)
+    try:
+        await client.connect()
+        ok = await client.connection.get_dcs(max_retries=3, backoff=1.0)
+        logger.info("Rubika Data Centers: %s", "OK" if ok else "FAILED")
+    except Exception as exc:
+        logger.warning(
+            "Rubika Data Centers در دسترس نیست: %s "
+            "(اگر ادامه دارد، از RUBIKA_PROXY استفاده کنید)",
+            exc or type(exc).__name__,
+        )
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        cleanup_session_files(tmp)
+
+
 async def main() -> None:
     bot, dp = build_app()
-    logger.warning("[POLLING] starting...")
+    logger.info("[POLLING] starting...")
+    asyncio.create_task(warmup_rubika_api())
     await dp.start_polling(bot, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-
-
